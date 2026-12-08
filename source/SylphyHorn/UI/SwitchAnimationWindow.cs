@@ -17,12 +17,22 @@ namespace SylphyHorn.UI
 	/// does not depend on the screen resolution.
 	/// Creating and first showing a full-screen window takes a few hundred milliseconds,
 	/// so instances are created in advance and reused by hiding and showing them.
+	/// On a screen with an adjacent screen, a moving window would appear on the other screen,
+	/// so the window stays in place and shows both desktops, moving the images inside it (clipped to the window) instead.
 	/// </remarks>
 	internal sealed class SwitchAnimationWindow : Window
 	{
 		private readonly Image _image;
+		private readonly Image _outgoingImage;
+		private readonly TranslateTransform _imageOffset = new TranslateTransform();
+		private readonly TranslateTransform _outgoingImageOffset = new TranslateTransform();
 		private IntPtr _handle;
 		private bool _cloaked;
+
+		/// <summary>
+		/// Whether the window shows both desktops and moves the images inside it, instead of moving itself.
+		/// </summary>
+		private bool _slidesContent;
 
 		/// <summary>
 		/// The bounds of the screen in physical pixels.
@@ -32,8 +42,10 @@ namespace SylphyHorn.UI
 		public SwitchAnimationWindow(System.Drawing.Rectangle bounds)
 		{
 			this.ScreenBounds = bounds;
-			this._image = new Image { Stretch = Stretch.Fill, };
+			this._image = new Image { Stretch = Stretch.Fill, RenderTransform = this._imageOffset, };
+			this._outgoingImage = new Image { Stretch = Stretch.Fill, RenderTransform = this._outgoingImageOffset, };
 			RenderOptions.SetBitmapScalingMode(this._image, BitmapScalingMode.NearestNeighbor);
+			RenderOptions.SetBitmapScalingMode(this._outgoingImage, BitmapScalingMode.NearestNeighbor);
 
 			this.WindowStyle = WindowStyle.None;
 			this.ResizeMode = ResizeMode.NoResize;
@@ -43,7 +55,7 @@ namespace SylphyHorn.UI
 			this.Focusable = false;
 			this.IsHitTestVisible = false;
 			this.Background = Brushes.Black;
-			this.Content = this._image;
+			this.Content = new Grid { ClipToBounds = true, Children = { this._outgoingImage, this._image, }, };
 
 			// Initial placement in DIPs; the window is placed in physical pixels by SetWindowPos afterward.
 			var scale = GetSystemDpiScale();
@@ -93,7 +105,24 @@ namespace SylphyHorn.UI
 		/// </remarks>
 		public void ShowSnapshot(BitmapSource snapshot)
 		{
+			this.ShowSnapshot(snapshot, null, 0);
+		}
+
+		/// <summary>
+		/// Shows the snapshots of both desktops cloaked, at the start of a slide inside the window (see <see cref="Slide"/>).
+		/// </summary>
+		/// <param name="direction">1 when moving to the right desktop, -1 when moving to the left desktop.</param>
+		public void ShowSnapshots(BitmapSource outgoing, BitmapSource incoming, int direction)
+		{
+			this.ShowSnapshot(incoming, outgoing, direction);
+		}
+
+		private void ShowSnapshot(BitmapSource snapshot, BitmapSource outgoing, int direction)
+		{
 			this._image.Source = snapshot;
+			this._outgoingImage.Source = outgoing;
+			this._slidesContent = outgoing != null;
+			this.PlaceContent(0.0, direction);
 			this.ShowCloaked();
 		}
 
@@ -128,6 +157,14 @@ namespace SylphyHorn.UI
 		/// </remarks>
 		public void Slide(double progress, int direction, bool incoming)
 		{
+			if (this._slidesContent)
+			{
+				this.PlaceContent(progress, direction);
+				this.MoveTo(this.ScreenBounds.Left, this.ScreenBounds.Top);
+				this.Cloak(false);
+				return;
+			}
+
 			var width = this.ScreenBounds.Width;
 			var offset = (int)Math.Round(-direction * width * Math.Max(0.0, Math.Min(1.0, progress)));
 			if (incoming)
@@ -137,6 +174,24 @@ namespace SylphyHorn.UI
 
 			this.MoveTo(this.ScreenBounds.Left + offset, this.ScreenBounds.Top);
 			this.Cloak(false);
+		}
+
+		/// <summary>
+		/// Moves the images inside the window: WPF redraws the window, but nothing appears outside of it.
+		/// </summary>
+		private void PlaceContent(double progress, int direction)
+		{
+			if (!this._slidesContent)
+			{
+				this._imageOffset.X = 0.0;
+				this._outgoingImageOffset.X = 0.0;
+				return;
+			}
+
+			var width = this.ActualWidth > 0 ? this.ActualWidth : this.Width;
+			var offset = Math.Round(-direction * width * Math.Max(0.0, Math.Min(1.0, progress)));
+			this._outgoingImageOffset.X = offset;
+			this._imageOffset.X = offset + direction * width;
 		}
 
 		private void Cloak(bool cloak)
@@ -162,6 +217,9 @@ namespace SylphyHorn.UI
 		{
 			this.Hide();
 			this._image.Source = null;
+			this._outgoingImage.Source = null;
+			this._slidesContent = false;
+			this.PlaceContent(0.0, 0);
 		}
 
 		private static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)

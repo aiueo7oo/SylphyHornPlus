@@ -226,28 +226,31 @@ namespace SylphyHorn.Services
 				}
 			}
 
-			var pairs = _screens.Select(x => x.PrepareWindows(current.Id, target.Id, reuseCovering: settling)).ToList();
+			// A window sliding over an edge adjacent to another screen would appear on that screen,
+			// so on such a screen the images slide inside one window that stays in place.
+			var slidesInside = _screens.Select(x => !CanMoveWindows(x.Bounds)).ToList();
+			var pairs = _screens.Select((x, i) => x.PrepareWindows(current.Id, target.Id, reuseCovering: settling, slideInside: slidesInside[i], direction)).ToList();
 
 			// Make sure the snapshots are rendered before they appear; the windows are still cloaked.
 			WaitForPresent();
 
-			// A window sliding over an edge adjacent to another screen would appear on that screen,
-			// so such a screen is covered at once instead.
 			var moving = new List<(SwitchAnimationWindow Window, bool Incoming)>();
 			for (var i = 0; i < _screens.Count; i++)
 			{
 				var (outgoing, incoming) = pairs[i];
-				if (CanSlide(_screens[i].Bounds))
+				if (slidesInside[i])
+				{
+					// The incoming window shows both desktops now; the outgoing one is no longer needed.
+					incoming.Slide(0.0, direction, incoming: true);
+					outgoing.Release();
+					moving.Add((incoming, true));
+				}
+				else
 				{
 					outgoing.Slide(0.0, direction, incoming: false);
 					incoming.Slide(0.0, direction, incoming: true);
 					moving.Add((outgoing, false));
 					moving.Add((incoming, true));
-				}
-				else
-				{
-					incoming.Slide(1.0, direction, incoming: true);
-					outgoing.Release();
 				}
 			}
 
@@ -285,9 +288,13 @@ namespace SylphyHorn.Services
 		}
 
 		/// <summary>
-		/// Whether both images can slide on the screen without appearing on an adjacent screen.
+		/// Whether the windows of both images can move on the screen without appearing on an adjacent screen.
 		/// </summary>
-		private static bool CanSlide(System.Drawing.Rectangle screen)
+		/// <remarks>
+		/// Moving the windows costs nothing per frame. Otherwise the images move inside a window,
+		/// which WPF redraws on every frame (a window region cannot clip a WPF window: WPF stops rendering it).
+		/// </remarks>
+		private static bool CanMoveWindows(System.Drawing.Rectangle screen)
 		{
 			var left = new System.Drawing.Rectangle(screen.Left - screen.Width, screen.Top, screen.Width, screen.Height);
 			var right = new System.Drawing.Rectangle(screen.Right, screen.Top, screen.Width, screen.Height);
@@ -638,7 +645,8 @@ namespace SylphyHorn.Services
 			/// Shows the snapshots of the outgoing and incoming desktops, cloaked.
 			/// </summary>
 			/// <param name="reuseCovering">true to use the window still covering the screen as the outgoing window.</param>
-			public (SwitchAnimationWindow Outgoing, SwitchAnimationWindow Incoming) PrepareWindows(Guid fromId, Guid toId, bool reuseCovering)
+			/// <param name="slideInside">true to show both snapshots in the incoming window, which stays in place.</param>
+			public (SwitchAnimationWindow Outgoing, SwitchAnimationWindow Incoming) PrepareWindows(Guid fromId, Guid toId, bool reuseCovering, bool slideInside, int direction)
 			{
 				int outgoingIndex;
 				if (reuseCovering && this._latest >= 0 && this._windows[this._latest].IsVisible)
@@ -649,12 +657,19 @@ namespace SylphyHorn.Services
 				{
 					this.HideAll();
 					outgoingIndex = 0;
-					this._windows[outgoingIndex].ShowSnapshot(this._snapshots[fromId]);
+					if (!slideInside) this._windows[outgoingIndex].ShowSnapshot(this._snapshots[fromId]);
 				}
 
 				var incomingIndex = 1 - outgoingIndex;
 				this._windows[incomingIndex].Release();
-				this._windows[incomingIndex].ShowSnapshot(this._snapshots[toId]);
+				if (slideInside)
+				{
+					this._windows[incomingIndex].ShowSnapshots(this._snapshots[fromId], this._snapshots[toId], direction);
+				}
+				else
+				{
+					this._windows[incomingIndex].ShowSnapshot(this._snapshots[toId]);
+				}
 				this._latest = incomingIndex;
 
 				return (this._windows[outgoingIndex], this._windows[incomingIndex]);
