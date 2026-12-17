@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,22 +18,21 @@ namespace SylphyHorn.UI
 	/// does not depend on the screen resolution.
 	/// Creating and first showing a full-screen window takes a few hundred milliseconds,
 	/// so instances are created in advance and reused by hiding and showing them.
-	/// On a screen with an adjacent screen, a moving window would appear on the other screen,
-	/// so the window stays in place and shows both desktops, moving the images inside it (clipped to the window) instead.
+	/// With multiple screens, the desktops slide across all screens as one, like the Windows animation,
+	/// so each window stays on its screen and moves the images inside it (clipped to the window) instead.
 	/// </remarks>
 	internal sealed class SwitchAnimationWindow : Window
 	{
 		private readonly Image _image;
-		private readonly Image _outgoingImage;
-		private readonly TranslateTransform _imageOffset = new TranslateTransform();
-		private readonly TranslateTransform _outgoingImageOffset = new TranslateTransform();
+		private readonly Canvas _strip;
+		private readonly TranslateTransform _stripOffset = new TranslateTransform();
 		private IntPtr _handle;
 		private bool _cloaked;
 
 		/// <summary>
-		/// Whether the window shows both desktops and moves the images inside it, instead of moving itself.
+		/// The width of one desktop in the strip in physical pixels, or 0 when the window moves itself instead of the strip.
 		/// </summary>
-		private bool _slidesContent;
+		private int _stripWidth;
 
 		/// <summary>
 		/// The bounds of the screen in physical pixels.
@@ -42,10 +42,10 @@ namespace SylphyHorn.UI
 		public SwitchAnimationWindow(System.Drawing.Rectangle bounds)
 		{
 			this.ScreenBounds = bounds;
-			this._image = new Image { Stretch = Stretch.Fill, RenderTransform = this._imageOffset, };
-			this._outgoingImage = new Image { Stretch = Stretch.Fill, RenderTransform = this._outgoingImageOffset, };
+			this._image = new Image { Stretch = Stretch.Fill, };
+			this._strip = new Canvas { RenderTransform = this._stripOffset, };
 			RenderOptions.SetBitmapScalingMode(this._image, BitmapScalingMode.NearestNeighbor);
-			RenderOptions.SetBitmapScalingMode(this._outgoingImage, BitmapScalingMode.NearestNeighbor);
+			RenderOptions.SetBitmapScalingMode(this._strip, BitmapScalingMode.NearestNeighbor);
 
 			this.WindowStyle = WindowStyle.None;
 			this.ResizeMode = ResizeMode.NoResize;
@@ -55,7 +55,7 @@ namespace SylphyHorn.UI
 			this.Focusable = false;
 			this.IsHitTestVisible = false;
 			this.Background = Brushes.Black;
-			this.Content = new Grid { ClipToBounds = true, Children = { this._outgoingImage, this._image, }, };
+			this.Content = new Grid { ClipToBounds = true, Children = { this._image, this._strip, }, };
 
 			// Initial placement in DIPs; the window is placed in physical pixels by SetWindowPos afterward.
 			var scale = GetSystemDpiScale();
@@ -105,25 +105,50 @@ namespace SylphyHorn.UI
 		/// </remarks>
 		public void ShowSnapshot(BitmapSource snapshot)
 		{
-			this.ShowSnapshot(snapshot, null, 0);
+			this.ClearStrip();
+			this._image.Source = snapshot;
+			this.ShowCloaked();
 		}
 
 		/// <summary>
-		/// Shows the snapshots of both desktops cloaked, at the start of a slide inside the window (see <see cref="Slide"/>).
+		/// Shows the part of the strip on this screen cloaked, at the start of the slide (see <see cref="Slide"/>).
 		/// </summary>
-		/// <param name="direction">1 when moving to the right desktop, -1 when moving to the left desktop.</param>
-		public void ShowSnapshots(BitmapSource outgoing, BitmapSource incoming, int direction)
+		public void ShowStrip(SwitchAnimationStrip strip)
 		{
-			this.ShowSnapshot(incoming, outgoing, direction);
+			this.ClearStrip();
+			this._image.Source = null;
+
+			var scale = this.GetDipsPerPixel();
+			void Add(IReadOnlyList<(BitmapSource Snapshot, System.Drawing.Rectangle Bounds)> snapshots, int offset)
+			{
+				foreach (var (snapshot, bounds) in snapshots)
+				{
+					var image = new Image { Source = snapshot, Stretch = Stretch.Fill, Width = bounds.Width * scale, Height = bounds.Height * scale, };
+					Canvas.SetLeft(image, (bounds.Left - this.ScreenBounds.Left + offset) * scale);
+					Canvas.SetTop(image, (bounds.Top - this.ScreenBounds.Top) * scale);
+					this._strip.Children.Add(image);
+				}
+			}
+
+			// The incoming desktop follows the outgoing one in the strip, on the side the desktops come from.
+			Add(strip.Outgoing, 0);
+			Add(strip.Incoming, strip.Direction * strip.Width);
+			this._stripWidth = strip.Width;
+			this._stripOffset.X = 0.0;
+			this.ShowCloaked();
 		}
 
-		private void ShowSnapshot(BitmapSource snapshot, BitmapSource outgoing, int direction)
+		private void ClearStrip()
 		{
-			this._image.Source = snapshot;
-			this._outgoingImage.Source = outgoing;
-			this._slidesContent = outgoing != null;
-			this.PlaceContent(0.0, direction);
-			this.ShowCloaked();
+			this._strip.Children.Clear();
+			this._stripWidth = 0;
+			this._stripOffset.X = 0.0;
+		}
+
+		private double GetDipsPerPixel()
+		{
+			var width = this.ActualWidth > 0 ? this.ActualWidth : this.Width;
+			return width / this.ScreenBounds.Width;
 		}
 
 		private void ShowCloaked()
@@ -157,9 +182,11 @@ namespace SylphyHorn.UI
 		/// </remarks>
 		public void Slide(double progress, int direction, bool incoming)
 		{
-			if (this._slidesContent)
+			if (this._stripWidth > 0)
 			{
-				this.PlaceContent(progress, direction);
+				// The strip moves inside the window: WPF redraws the window, but nothing appears outside of it.
+				var stripOffset = Math.Round(-direction * this._stripWidth * Math.Max(0.0, Math.Min(1.0, progress)));
+				this._stripOffset.X = stripOffset * this.GetDipsPerPixel();
 				this.MoveTo(this.ScreenBounds.Left, this.ScreenBounds.Top);
 				this.Cloak(false);
 				return;
@@ -174,24 +201,6 @@ namespace SylphyHorn.UI
 
 			this.MoveTo(this.ScreenBounds.Left + offset, this.ScreenBounds.Top);
 			this.Cloak(false);
-		}
-
-		/// <summary>
-		/// Moves the images inside the window: WPF redraws the window, but nothing appears outside of it.
-		/// </summary>
-		private void PlaceContent(double progress, int direction)
-		{
-			if (!this._slidesContent)
-			{
-				this._imageOffset.X = 0.0;
-				this._outgoingImageOffset.X = 0.0;
-				return;
-			}
-
-			var width = this.ActualWidth > 0 ? this.ActualWidth : this.Width;
-			var offset = Math.Round(-direction * width * Math.Max(0.0, Math.Min(1.0, progress)));
-			this._outgoingImageOffset.X = offset;
-			this._imageOffset.X = offset + direction * width;
 		}
 
 		private void Cloak(bool cloak)
@@ -217,9 +226,7 @@ namespace SylphyHorn.UI
 		{
 			this.Hide();
 			this._image.Source = null;
-			this._outgoingImage.Source = null;
-			this._slidesContent = false;
-			this.PlaceContent(0.0, 0);
+			this.ClearStrip();
 		}
 
 		private static IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -283,5 +290,25 @@ namespace SylphyHorn.UI
 		[return: MarshalAs(UnmanagedType.Bool)]
 		private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
+	}
+
+	/// <summary>
+	/// The snapshots of the outgoing and incoming desktops on all screens, which slide as one strip.
+	/// </summary>
+	internal sealed class SwitchAnimationStrip
+	{
+		public IReadOnlyList<(BitmapSource Snapshot, System.Drawing.Rectangle Bounds)> Outgoing { get; set; }
+
+		public IReadOnlyList<(BitmapSource Snapshot, System.Drawing.Rectangle Bounds)> Incoming { get; set; }
+
+		/// <summary>
+		/// 1 when moving to the right desktop (the strip moves to the left), -1 when moving to the left desktop.
+		/// </summary>
+		public int Direction { get; set; }
+
+		/// <summary>
+		/// The width of one desktop in physical pixels: from the left edge of the leftmost screen to the right edge of the rightmost one.
+		/// </summary>
+		public int Width { get; set; }
 	}
 }

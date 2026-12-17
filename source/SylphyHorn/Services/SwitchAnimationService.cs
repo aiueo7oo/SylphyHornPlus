@@ -226,10 +226,10 @@ namespace SylphyHorn.Services
 				}
 			}
 
-			// A window sliding over an edge adjacent to another screen would appear on that screen,
-			// so on such a screen the images slide inside one window that stays in place.
-			var slidesInside = _screens.Select(x => !CanMoveWindows(x.Bounds)).ToList();
-			var pairs = _screens.Select((x, i) => x.PrepareWindows(current.Id, target.Id, reuseCovering: settling, slideInside: slidesInside[i], direction)).ToList();
+			// With multiple screens, the desktops slide across all screens as one strip, like the Windows animation:
+			// each screen shows its part of the strip, moving inside a window that stays in place.
+			var strip = _screens.Count > 1 ? CreateStrip(current.Id, target.Id, direction) : null;
+			var pairs = _screens.Select(x => x.PrepareWindows(current.Id, target.Id, reuseCovering: settling, strip)).ToList();
 
 			// Make sure the snapshots are rendered before they appear; the windows are still cloaked.
 			WaitForPresent();
@@ -238,7 +238,7 @@ namespace SylphyHorn.Services
 			for (var i = 0; i < _screens.Count; i++)
 			{
 				var (outgoing, incoming) = pairs[i];
-				if (slidesInside[i])
+				if (strip != null)
 				{
 					// The incoming window shows both desktops now; the outgoing one is no longer needed.
 					incoming.Slide(0.0, direction, incoming: true);
@@ -288,18 +288,22 @@ namespace SylphyHorn.Services
 		}
 
 		/// <summary>
-		/// Whether the windows of both images can move on the screen without appearing on an adjacent screen.
+		/// The snapshots of both desktops on all screens. One desktop in the strip is as wide as all screens together,
+		/// so moving to the right desktop shows, on the left screen, the right part of the current desktop and then
+		/// the left part of the next one passing by.
 		/// </summary>
-		/// <remarks>
-		/// Moving the windows costs nothing per frame. Otherwise the images move inside a window,
-		/// which WPF redraws on every frame (a window region cannot clip a WPF window: WPF stops rendering it).
-		/// </remarks>
-		private static bool CanMoveWindows(System.Drawing.Rectangle screen)
+		private static SwitchAnimationStrip CreateStrip(Guid fromId, Guid toId, int direction)
 		{
-			var left = new System.Drawing.Rectangle(screen.Left - screen.Width, screen.Top, screen.Width, screen.Height);
-			var right = new System.Drawing.Rectangle(screen.Right, screen.Top, screen.Width, screen.Height);
+			var left = _screens.Min(x => x.Bounds.Left);
+			var right = _screens.Max(x => x.Bounds.Right);
 
-			return _screens.All(x => !x.Bounds.IntersectsWith(left) && !x.Bounds.IntersectsWith(right));
+			return new SwitchAnimationStrip
+			{
+				Outgoing = _screens.Select(x => (x.GetSnapshot(fromId), x.Bounds)).ToList(),
+				Incoming = _screens.Select(x => (x.GetSnapshot(toId), x.Bounds)).ToList(),
+				Direction = direction,
+				Width = right - left,
+			};
 		}
 
 		private static void OnAnimationCompleted(object sender, EventArgs e)
@@ -624,6 +628,11 @@ namespace SylphyHorn.Services
 				return this._snapshots.ContainsKey(desktopId);
 			}
 
+			public BitmapSource GetSnapshot(Guid desktopId)
+			{
+				return this._snapshots[desktopId];
+			}
+
 			/// <summary>
 			/// Makes the last capture the snapshot of the desktop. The previous snapshot is released.
 			/// </summary>
@@ -645,8 +654,8 @@ namespace SylphyHorn.Services
 			/// Shows the snapshots of the outgoing and incoming desktops, cloaked.
 			/// </summary>
 			/// <param name="reuseCovering">true to use the window still covering the screen as the outgoing window.</param>
-			/// <param name="slideInside">true to show both snapshots in the incoming window, which stays in place.</param>
-			public (SwitchAnimationWindow Outgoing, SwitchAnimationWindow Incoming) PrepareWindows(Guid fromId, Guid toId, bool reuseCovering, bool slideInside, int direction)
+			/// <param name="strip">The strip of all screens to show in the incoming window, which stays in place; null to move the windows.</param>
+			public (SwitchAnimationWindow Outgoing, SwitchAnimationWindow Incoming) PrepareWindows(Guid fromId, Guid toId, bool reuseCovering, SwitchAnimationStrip strip)
 			{
 				int outgoingIndex;
 				if (reuseCovering && this._latest >= 0 && this._windows[this._latest].IsVisible)
@@ -657,14 +666,14 @@ namespace SylphyHorn.Services
 				{
 					this.HideAll();
 					outgoingIndex = 0;
-					if (!slideInside) this._windows[outgoingIndex].ShowSnapshot(this._snapshots[fromId]);
+					if (strip == null) this._windows[outgoingIndex].ShowSnapshot(this._snapshots[fromId]);
 				}
 
 				var incomingIndex = 1 - outgoingIndex;
 				this._windows[incomingIndex].Release();
-				if (slideInside)
+				if (strip != null)
 				{
-					this._windows[incomingIndex].ShowSnapshots(this._snapshots[fromId], this._snapshots[toId], direction);
+					this._windows[incomingIndex].ShowStrip(strip);
 				}
 				else
 				{
